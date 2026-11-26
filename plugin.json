@@ -1,0 +1,17 @@
+{
+  "name": "claude",
+  "displayName": "Claude API",
+  "version": "1.0.0",
+  "description": "Consult Anthropic Claude for second opinions, code reviews, and deep analysis via the official Claude API. Self-updating model list, effort checks, multi-turn follow-ups, and cost guard.",
+  "author": {
+    "name": "Md Abdullah Al Farooq",
+    "url": "https://github.com/borun"
+  },
+  "homepage": "https://github.com/borun/claude-skill",
+  "repository": "https://github.com/borun/claude-skill",
+  "suggestedPrompts": [
+    "Consult Claude Opus High: review my latest git diff for bugs and edge cases",
+    "Ask Claude Fable to critique this architecture and identify hidden risks",
+    "Check available Claude models, effort levels, and current API prices"
+  ]
+}

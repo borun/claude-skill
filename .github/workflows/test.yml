@@ -1,0 +1,23 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.x"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests (offline, against a fake Anthropic API)
+        run: python -m unittest discover -s tests -v
+      - name: Manifest and catalog are valid JSON
+        run: python -c "import json; json.load(open('plugin.json')); json.load(open('skills/claude/catalog.json'))"

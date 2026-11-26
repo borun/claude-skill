@@ -1,0 +1,75 @@
+{
+  "verified_on": "2026-11-26",
+  "sources": {
+    "prices": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "effort": "https://platform.claude.com/docs/en/build-with-claude/effort",
+    "models": "https://platform.claude.com/docs/en/about-claude/models/overview"
+  },
+  "units": "input/output: USD per 1M tokens (standard Messages API tier; thinking tokens are included in output_tokens). long_context: optional higher rate above a prompt token threshold. changes: scheduled price changes applied automatically from their date.",
+  "effort_levels": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+  ],
+  "models": {
+    "claude-fable-5-2": {
+      "use_for": "Anthropic's strongest reasoning model for demanding multi-step analysis, hard bugs, and long-horizon design questions. Slowest and most expensive.",
+      "input": 8.0,
+      "output": 40.0,
+      "effort": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high"
+    },
+    "claude-opus-5-5": {
+      "use_for": "Frontier coding and heavy knowledge work: strong second opinion for complex reviews and architecture.",
+      "input": 4.0,
+      "output": 20.0,
+      "effort": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "medium"
+    },
+    "claude-sonnet-5-5": {
+      "use_for": "Best balance of intelligence, speed, and cost for everyday coding and second opinions. The built-in default.",
+      "input": 2.0,
+      "output": 10.0,
+      "effort": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high"
+    },
+    "claude-haiku-5-5": {
+      "use_for": "Fastest and cheapest: quick sanity checks, classification, extraction, and high-volume tasks.",
+      "input": 0.1,
+      "output": 0.5,
+      "long_context": {
+        "threshold": 100000,
+        "input": 0.5,
+        "output": 2.5
+      },
+      "effort": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "medium"
+    }
+  }
+}
