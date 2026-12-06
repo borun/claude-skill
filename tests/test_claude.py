@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -122,6 +123,10 @@ class FakeAnthropic(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         for n, (ev, data) in enumerate(events):
             if drop_after is not None and n == drop_after:
+                # Let the client read what was sent before the reset: on Windows, an abortive close
+                # discards data the client hasn't read yet, so an immediate reset would lose it.
+                self.wfile.flush()
+                time.sleep(0.5)
                 return self.drop()
             self.wfile.write(f"event: {ev}\ndata: {json.dumps(data)}\n\n".encode())
         self.close_connection = True
