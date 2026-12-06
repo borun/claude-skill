@@ -17,10 +17,11 @@ Agent:  [claude] opus-high → claude-opus-5-5 · effort high (supported by API)
 ## Why this plugin
 
 - **It doesn't go stale.** Model names and capabilities come from Anthropic's live `GET /v1/models` endpoint for your key, so `opus`, `sonnet`, `haiku`, and `fable` always resolve to the newest active stable version. You get a one-line notice when Anthropic ships a new release.
-- **It checks before it spends.** Every request runs preflight checks: is the model available for your key, is the requested effort level supported, and what will the input cost? A cost guard ($0.50 by default) stops oversized requests until you approve.
+- **It checks before it spends.** Every request runs preflight checks: is the model available for your key, is the requested effort level supported, and what will it cost? The estimate covers the input (counted exactly by Anthropic's token counter for large inputs) and the likely thinking and answer. A cost guard ($0.50 by default) stops oversized requests until you approve, and a large input at high effort gets a warning that thinking may use up `max_tokens`.
 - **It tells you the real cost.** Every call ends with input, output, thinking, and cache token counts plus an estimated cost (without double-counting thinking tokens, and automatically applying tiered long-context rates and scheduled price changes).
 - **Multi-turn conversations & rich files.** Follow up in the same conversation with `-c CONVERSATION_ID` (stored locally in `~/.cache/claude-skill/conversations/` with `0600` permissions), pipe diffs from stdin (`-f -`), and attach images (PNG/JPEG/WebP/GIF) or native PDFs.
-- **Handles large outputs automatically.** Requests with `--max-tokens` above `21000` automatically switch to SSE streaming so Anthropic's non-streaming limit is never hit.
+- **Long requests stay safe.** Large inputs and high-effort requests stream, with room to think (`max_tokens` 64,000 unless set), so a long answer doesn't sit on one quiet connection. Overload (529), rate limits and server errors are retried twice. A connection that drops mid-answer is reported with any partial answer and its cost, and never silently sent again, so you don't pay twice.
+- **No unexplained failures.** An answer cut off because thinking used the whole output budget, or a refusal, comes with its cost and a plain explanation instead of raw JSON.
 - **It keeps your key safe.** The key comes from `$ANTHROPIC_API_KEY` or your system keychain, and is never pasted into chat or printed.
 - **It needs nothing extra.** It's one Python file using only the standard library, and runs on Python 3.9+ on macOS, Linux, and Windows.
 
@@ -173,7 +174,7 @@ claude.py catalog
 
 | Command | What it does |
 |---|---|
-| `ask` | Sends a question. Use `-f` for context files (`-f -` reads stdin, e.g. `git diff \| claude.py ask "Review" -f -`; images and PDFs are attached natively). Use `-c ID` to continue a conversation; the `conversation_id` is printed on stderr. `--max-tokens` defaults to `16384` and auto-streams above `21000`. |
+| `ask` | Sends a question. Use `-f` for context files (`-f -` reads stdin, e.g. `git diff \| claude.py ask "Review" -f -`; images and PDFs are attached natively). Use `-c ID` to continue a conversation; the `conversation_id` is printed on stderr. `--max-tokens` covers thinking and the answer: 16,384 by default, or 64,000 when streaming. Requests stream from 8,000 input tokens or at high effort and above; `--stream` / `--no-stream` override. |
 | `check` | Previews a request without sending a prompt. `--probe` confirms an effort level live with a tiny prompt (costs a fraction of a cent; a rejection is free). |
 | `models` | Lists each alias's current active model, effort levels, price, and role. `--all` lists every model ID your key can use. |
 | `doctor` | Checks the key, config, catalog, and API reachability. |
@@ -186,13 +187,13 @@ The answer goes to stdout. Status lines (`[claude] …`) and errors go to stderr
 | Setting | `~/.config/claude-skill/config.json` key | Environment variable | Built-in default |
 |---|---|---|---|
 | Default model | `default_model` | `CLAUDE_DEFAULT_MODEL` | `sonnet` |
-| Cost guard (USD of estimated input) | `max_input_cost` | `CLAUDE_MAX_INPUT_COST` | `0.50` |
-| Default max output tokens | `max_tokens` | `CLAUDE_MAX_TOKENS` | `16384` |
+| Cost guard (USD: estimated input plus likely thinking and answer) | `max_cost` (1.0: `max_input_cost`) | `CLAUDE_MAX_COST` (1.0: `CLAUDE_MAX_INPUT_COST`) | `0.50` |
+| Max output tokens, thinking included | `max_tokens` | `CLAUDE_MAX_TOKENS` | `16384`, or `64000` when streaming (a set value is always used) |
 
 For example:
 
 ```json
-{ "default_model": "opus-high", "max_input_cost": 1.0 }
+{ "default_model": "opus-high", "max_cost": 1.0 }
 ```
 
 Environment variables override the config file. `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` are respected.
@@ -209,7 +210,7 @@ Pull requests that refresh `catalog.json` are welcome. Update `verified_on` and 
 
 ## Costs, privacy, and terms
 
-- You pay Anthropic for what you use, at the rates on your Anthropic Console account. Thinking tokens are included in `output_tokens` and billed at output token rates.
+- You pay Anthropic for what you use, at the rates on your Anthropic Console account. Thinking tokens are included in `output_tokens`, billed at output rates, and count toward `max_tokens`. The thinking estimate before a call is a guess from the input size and effort; the cost line after it is exact.
 - Everything you send goes to Anthropic. `SKILL.md` instructs the agent to send only what the question needs, and never `.env` files, keys, or credentials. Review what your agent sends.
 - This plugin uses the official Anthropic Messages API with your own API key. It does not use or reuse a Claude.ai or Claude Code subscription login.
 
@@ -220,10 +221,14 @@ Pull requests that refresh `catalog.json` are welcome. Update `verified_on` and 
 | `no API key found` | Store the key as in step 2, then run `doctor`. |
 | `API error 401` | Check that `ANTHROPIC_API_KEY` is valid and active in [console.anthropic.com](https://console.anthropic.com/). |
 | `API error 403` or `429` | Your account may lack access to that model, or you hit a rate/spend limit. Try `-m haiku` or retry shortly. |
-| `API error 529` | Anthropic's API is temporarily overloaded. Wait a moment and retry. |
+| `API error 529` | Anthropic's API is overloaded; the script already retried twice. Wait a moment and try again. |
 | `not a known alias or a model in Anthropic's live list` | Run `models --all` to see every model ID your key can use. |
 | `refresh the catalog` | Ask your agent to refresh it (steps are in `SKILL.md`), or pull the latest version of this repo. |
-| `output stopped at max_tokens` | Raise `--max-tokens` (e.g. `--max-tokens 32768`); values above `21000` stream automatically. |
+| `used its whole output budget thinking` | Thinking counts toward `max_tokens`. The cost line shows what the call cost. Lower the effort, send less, or raise `--max-tokens` (up to the model's limit, 128,000 on current models). A retry is a new, paid request. |
+| `the answer was cut off at max_tokens` | The text is partial. Raise `--max-tokens` or lower the effort. |
+| `Claude declined this request (category)` | A safety classifier declined it. Rephrase, send less, or try another model. |
+| `connection ... was lost` / `the stream was cut off` | The request may already be billed; any partial answer and its cost are shown. Large and high-effort requests stream, which makes this rarer. |
+| `warning: ... may use all of it before any answer` | The input is large for the effort level. Split it, lower the effort, or raise `--max-tokens`. |
 
 ## Development
 

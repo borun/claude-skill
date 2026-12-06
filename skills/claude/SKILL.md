@@ -23,12 +23,17 @@ The script keeps itself current, so nothing here needs editing when Anthropic sh
 3. **Run it.** Before spending anything, the script checks the request and prints a `[claude]` preflight line on stderr:
    - The model must be in Anthropic's live list for this key. Otherwise it stops and suggests close matches.
    - It states whether the effort level is supported by the model's live capabilities, was accepted before, is in Anthropic's docs, or is rejected/unsupported.
-   - It shows the price and an input-cost estimate. Above the cost guard ($0.50 by default) it stops: ask the user, then rerun with `--yes`.
+   - It shows the price and a cost estimate: the input (counted exactly by the API for large inputs) plus the likely thinking and answer, which count as output. Above the cost guard ($0.50 by default) it stops: ask the user, then rerun with `--yes`.
+   - A large input at high effort gets a warning that thinking may use all of `max_tokens` before any answer. Tell the user before sending, and suggest splitting the input or a lower effort.
+   - Large or high-effort requests stream, with `max_tokens` 64,000 unless set, so a long answer doesn't sit on one quiet connection.
 4. **Act on what it reports. Never substitute silently.**
    - The model is missing, or the effort is rejected/unsupported: tell the user and offer the suggestion it prints (for example, `claude-opus-4-6` does not support `xhigh`, so it suggests `high`). Rerun only with their OK, unless they already said to use the closest.
    - `"opus" now means X (was Y)`: Anthropic released a newer version. Mention it in one line.
    - `refresh the catalog` (a price is missing, or prices are over 30 days old): do the refresh below, and tell the user what changed.
-   - 401, 403, 429, or 529 errors: pass on the hint the script prints (bad key, account tier/rate limit, or API overload).
+   - 401, 403, 429, or 529 errors: pass on the hint the script prints (bad key, account tier/rate limit, or API overload). Overload, rate limits and server errors were already retried twice.
+   - **Thinking used the whole output budget** (`stop_reason=max_tokens` and no answer): the `[claude]` line shows what the call cost; tell the user that and the cause. Offer a lower effort, a smaller input, or a higher `--max-tokens` (up to the model's limit). There is no way to continue a cut-off answer on this API, so a retry is a new, paid request: ask first.
+   - **A refusal** (`stop_reason=refusal`): pass on the category the script prints. Rephrasing, sending less, or another model may help.
+   - **The connection was lost, or the stream was cut off:** the request may already be billed; the script prints any partial answer and its cost. Don't resend it without the user's OK.
 5. **Report back.** Give Claude's answer, attributed ("Claude Opus 5.5 says…"). Then give your own assessment: check its claims against the code, and say which points you agree or disagree with and why. Finish with the cost line the script printed.
 
 Every call costs the user money. You may suggest a Claude cross-check for a high-stakes change, but run it only after the user agrees, and never call it in a loop.
@@ -36,7 +41,7 @@ Every call costs the user money. You may suggest a Claude cross-check for a high
 ## Commands
 
 ```
-python3 <skill-dir>/scripts/claude.py ask "QUESTION" [-f FILE ...] [-m MODEL[-EFFORT]] [-t LEVEL] [-s SYSTEM] [-c ID] [--max-tokens N] [--yes]
+python3 <skill-dir>/scripts/claude.py ask "QUESTION" [-f FILE ...] [-m MODEL[-EFFORT]] [-t LEVEL] [-s SYSTEM] [-c ID] [--max-tokens N] [--stream | --no-stream] [--yes]
 python3 <skill-dir>/scripts/claude.py check [MODEL[-EFFORT]] [--probe] [--refresh]
 python3 <skill-dir>/scripts/claude.py models [--all] [--refresh]
 python3 <skill-dir>/scripts/claude.py doctor
@@ -47,7 +52,7 @@ python3 <skill-dir>/scripts/claude.py catalog
 - Rough roles, which stay stable across versions: Fable is the strongest reasoner (hardest problems and long-horizon analysis), Opus is frontier coding & architecture, Sonnet is the everyday speed/intelligence balance (default), and Haiku is fastest and cheapest. Run `models` for current versions, effort levels, and prices.
 - `-f -` reads stdin, e.g. `git diff | python3 <skill-dir>/scripts/claude.py ask "Review this diff" -f -`. Image files (PNG, JPEG, WebP, GIF) and PDF files passed with `-f` are attached natively as Anthropic image/document blocks.
 - A local `conversation_id` is printed on stderr. Pass it to `-c` to ask a follow-up in the same multi-turn conversation.
-- `--max-tokens` defaults to `16384` (covering both adaptive thinking and final text). Requests above `21000` automatically use SSE streaming so Anthropic's non-streaming limit is never hit.
+- `--max-tokens` covers thinking and the answer. It defaults to 16,384, or 64,000 when the request streams, unless the user configured one. Requests stream automatically from 8,000 input tokens, at high effort and above, or with `--max-tokens` above 21,000; `--stream` / `--no-stream` override that.
 - `check SPEC` previews a request without sending a prompt. `--probe` confirms an effort level live with a tiny prompt (costs a fraction of a cent; a rejection is free).
 - `doctor` checks the setup: where the key was found (never its value), the config, the catalog, and API access. Run it first when something fails.
 
@@ -61,6 +66,6 @@ python3 <skill-dir>/scripts/claude.py catalog
 ## Setup problems
 
 - No API key: ask the user to set `ANTHROPIC_API_KEY`, or store the key in the system keychain themselves. On macOS that's `security add-generic-password -a "$USER" -s anthropic-api-key -w`; on Linux, `secret-tool store --label="Anthropic API key" service anthropic-api-key`. Never ask them to paste the key into the chat.
-- Defaults live in `~/.config/claude-skill/config.json`, e.g. `{"default_model": "opus-high", "max_input_cost": 0.5, "max_tokens": 16384}`. The environment variables `CLAUDE_DEFAULT_MODEL`, `CLAUDE_MAX_INPUT_COST`, and `CLAUDE_MAX_TOKENS` take precedence.
+- Defaults live in `~/.config/claude-skill/config.json`, e.g. `{"default_model": "opus-high", "max_cost": 0.5, "max_tokens": 16384}`. The environment variables `CLAUDE_DEFAULT_MODEL`, `CLAUDE_MAX_COST`, and `CLAUDE_MAX_TOKENS` take precedence. `max_cost` is the cost guard for one request: input plus the likely thinking and answer. The 1.0 names `max_input_cost` and `CLAUDE_MAX_INPUT_COST` still work.
 - Learned state (cached model list, accepted/rejected effort levels, alias history) is in `~/.cache/claude-skill/state.json`, and local multi-turn conversations are stored in `~/.cache/claude-skill/conversations/`. Deleting them is safe.
 - `--raw` also prints the full JSON response to stderr, with large base64 payloads shortened.

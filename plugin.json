@@ -1,7 +1,7 @@
 {
   "name": "claude",
   "displayName": "Claude API",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Consult Anthropic Claude for second opinions, code reviews, and deep analysis via the official Claude API. Self-updating model list, effort checks, multi-turn follow-ups, and cost guard.",
   "author": {
     "name": "Md Abdullah Al Farooq",

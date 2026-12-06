@@ -2,6 +2,7 @@
 """Self-maintaining command-line client for the Anthropic Claude API (Messages API).
 
   claude.py ask     "question" [-f FILE ...] [-m MODEL[-EFFORT]] [-s SYSTEM] [-t LEVEL] [-c ID] [--max-tokens N] [--yes]
+                    [--stream | --no-stream]
   claude.py check   [MODEL[-EFFORT]] [--probe] [--refresh]
   claude.py models  [--all] [--refresh]
   claude.py doctor
@@ -17,9 +18,13 @@ copy in the config directory, whichever was checked more recently.
 API key lookup order: $ANTHROPIC_API_KEY, then the system keychain (macOS Keychain
 or Linux Secret Service) item with service name "anthropic-api-key".
 
-Settings: ~/.config/claude-skill/config.json, e.g. {"default_model": "opus-high"},
-or the environment variables CLAUDE_DEFAULT_MODEL, CLAUDE_MAX_INPUT_COST, and
-CLAUDE_MAX_TOKENS, which take precedence.
+Settings: ~/.config/claude-skill/config.json, e.g. {"default_model": "opus-high", "max_cost": 1},
+or the environment variables CLAUDE_DEFAULT_MODEL, CLAUDE_MAX_COST and CLAUDE_MAX_TOKENS,
+which take precedence. (max_input_cost / CLAUDE_MAX_INPUT_COST, from 1.0, are still read.)
+
+Long requests (large inputs, or high effort and above) stream, with room for thinking:
+thinking counts toward max_tokens. Overload, rate-limit and server errors are retried;
+a connection that drops mid-answer is reported, never silently sent again.
 """
 
 from __future__ import annotations
@@ -28,11 +33,13 @@ import argparse
 import base64
 import datetime as dt
 import difflib
+import http.client
 import json
 import mimetypes
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -41,7 +48,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 API_BASE = os.environ.get("ANTHROPIC_API_BASE", "https://api.anthropic.com/v1").rstrip("/")
 API_VERSION = os.environ.get("ANTHROPIC_API_VERSION", "2023-06-01")
@@ -60,7 +67,19 @@ MAX_INPUT_TOKENS_UNPRICED = 150_000
 MAX_TEXT_FILE_BYTES = 2_000_000
 MAX_IMAGE_FILE_BYTES = 20_000_000
 MAX_PDF_FILE_BYTES = 32_000_000
-STREAM_THRESHOLD = 21_000
+STREAM_THRESHOLD = 21_000   # above this max_tokens the API requires streaming
+LONG_MAX_TOKENS = 64_000    # max_tokens for a streamed request when none is set: room to think and answer
+STREAM_INPUT_TOKENS = 8_000  # from this input size, or at high effort and above, requests stream
+COUNT_TOKENS_ABOVE = 20_000  # estimates above this are replaced by the API's exact count
+LARGE_INPUT_WARN = 100_000
+MAX_RETRIES = 2
+RETRY_STATUSES = (429, 500, 502, 503, 504, 529)
+RETRY_BASE = float(os.environ.get("CLAUDE_RETRY_SECONDS", "1"))
+# What a request tends to spend on thinking plus the answer, by effort: (fixed part, share of the input).
+# A rough guide for the cost guard, from observed long-review runs; the exact spend shows after the call.
+OUTPUT_GUESS = {
+    "low": (300, 0.02), "medium": (800, 0.1), "high": (1_500, 0.4), "xhigh": (3_000, 0.6), "max": (5_000, 0.8),
+}
 BASE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 
 
@@ -87,10 +106,25 @@ def _setting(env: str, key: str, default):
 
 
 DEFAULT_MODEL = str(_setting("CLAUDE_DEFAULT_MODEL", "default_model", "sonnet"))
-try:
-    MAX_INPUT_COST = float(_setting("CLAUDE_MAX_INPUT_COST", "max_input_cost", 0.50))
-except (TypeError, ValueError):
-    MAX_INPUT_COST = 0.50
+
+
+def _max_cost() -> float:
+    """The cost guard, in USD per request. max_input_cost / CLAUDE_MAX_INPUT_COST are the 1.0 names."""
+    for env, key in (("CLAUDE_MAX_COST", "max_cost"), ("CLAUDE_MAX_INPUT_COST", "max_input_cost")):
+        value = os.environ.get(env)
+        if value in (None, ""):
+            value = CONFIG.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            print(f"[claude] ignoring {env} / {key}={value!r}: not a number", file=sys.stderr)
+    return 0.50
+
+
+MAX_COST = _max_cost()
+MAX_TOKENS_SET = bool(os.environ.get("CLAUDE_MAX_TOKENS") or CONFIG.get("max_tokens"))
 try:
     DEFAULT_MAX_TOKENS = max(1, int(_setting("CLAUDE_MAX_TOKENS", "max_tokens", 16384)))
 except (TypeError, ValueError):
@@ -213,10 +247,14 @@ class Store:
 # ---------------------------------------------------------------- API access
 
 class ApiError(Exception):
-    def __init__(self, status: int | None, message: str) -> None:
+    def __init__(self, status: int | None, message: str, *, never_sent: bool = False,
+                 retry_after: float | None = None, partial: dict | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.never_sent = never_sent      # the request never reached Anthropic, so sending it again is safe
+        self.retry_after = retry_after    # seconds, from the retry-after header
+        self.partial = partial            # what arrived before a stream broke off (usage, text so far)
 
     def __str__(self) -> str:
         text = f"API error {self.status}: {self.message}" if self.status else self.message
@@ -270,14 +308,37 @@ def api_key() -> str:
 
 
 def _parse_http_error(err: urllib.error.HTTPError) -> ApiError:
-    detail = err.read().decode("utf-8", "replace")
+    try:
+        detail = err.read().decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException):
+        detail = ""
     try:
         parsed = json.loads(detail)
         if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
             detail = parsed["error"].get("message") or detail
     except ValueError:
         pass
-    return ApiError(err.code, detail[:3000])
+    retry_after = None
+    try:
+        retry_after = float((err.headers or {}).get("retry-after") or "") or None
+    except (TypeError, ValueError):
+        pass
+    return ApiError(err.code, detail[:3000] or f"HTTP {err.code}", retry_after=retry_after)
+
+
+def _connect_error(err: Exception, timeout: float) -> ApiError:
+    """An error before any response arrived. Only a refused connection or a failed DNS lookup proves the
+    request never reached Anthropic; after a reset or a timeout it may be running, and billed."""
+    reason = getattr(err, "reason", err)
+    if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+        return ApiError(None, f"could not reach the Anthropic API: {reason}", never_sent=True)
+    if isinstance(reason, TimeoutError) or isinstance(err, TimeoutError):
+        return ApiError(None, f"no response within {timeout:.0f}s (raise --timeout)")
+    return ApiError(None, f"the connection to the Anthropic API was lost ({_describe(reason)})")
+
+
+def _describe(err: object) -> str:
+    return f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
 
 
 def api_request(method: str, path: str, body: dict | None = None, timeout: float = 60) -> dict:
@@ -288,14 +349,17 @@ def api_request(method: str, path: str, body: dict | None = None, timeout: float
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(f"{API_BASE}{path}", data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = response.read().decode("utf-8")
+        response = urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as err:
         raise _parse_http_error(err) from None
-    except urllib.error.URLError as err:
-        raise ApiError(None, f"could not reach the Anthropic API: {err.reason}") from None
-    except TimeoutError:
-        raise ApiError(None, f"no response within {timeout:.0f}s (raise --timeout)") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+        raise _connect_error(err, timeout) from None
+    try:
+        with response:
+            payload = response.read().decode("utf-8")
+    except (OSError, http.client.HTTPException) as err:
+        raise ApiError(None, f"the connection to the Anthropic API was lost while reading the answer ({_describe(err)}). "
+                             "The answer was probably generated and billed, but nothing usable arrived") from None
     try:
         return json.loads(payload)
     except ValueError:
@@ -316,6 +380,11 @@ def api_stream_messages(body: dict, timeout: float = 600) -> dict:
     blocks_by_index: dict[int, dict] = {}
     event_name = ""
     data_lines: list[str] = []
+    stopped = False
+
+    def so_far() -> dict:
+        message["content"] = [blocks_by_index[i] for i in sorted(blocks_by_index)]
+        return message
 
     def handle_event(ev_type: str, raw_data: str) -> None:
         if not raw_data or raw_data == "[DONE]":
@@ -354,12 +423,25 @@ def api_stream_messages(body: dict, timeout: float = 600) -> dict:
                     message[key] = delta[key]
             if isinstance(event.get("usage"), dict):
                 message["usage"].update(event["usage"])
+        elif kind == "message_stop":
+            nonlocal stopped
+            stopped = True
         elif kind == "error":
+            # An error inside a stream that started fine (HTTP 200), e.g. overloaded_error. What was generated
+            # before it is billed, so it isn't retried automatically.
             err_obj = event.get("error") or {}
-            raise ApiError(None, err_obj.get("message") or json.dumps(event))
+            status = 529 if err_obj.get("type") == "overloaded_error" else None
+            raise ApiError(status, "the answer stopped partway: " + (err_obj.get("message") or json.dumps(event)),
+                           partial=so_far())
 
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as err:
+        raise _parse_http_error(err) from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+        raise _connect_error(err, timeout) from None
+    try:
+        with response:
             for raw_line in response:
                 line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
                 if not line:
@@ -376,15 +458,30 @@ def api_stream_messages(body: dict, timeout: float = 600) -> dict:
                     data_lines.append(line[5:].lstrip())
             if data_lines:
                 handle_event(event_name, "\n".join(data_lines))
-    except urllib.error.HTTPError as err:
-        raise _parse_http_error(err) from None
-    except urllib.error.URLError as err:
-        raise ApiError(None, f"could not reach the Anthropic API: {err.reason}") from None
     except TimeoutError:
-        raise ApiError(None, f"no response within {timeout:.0f}s (raise --timeout)") from None
+        raise ApiError(None, f"the answer stopped arriving for {timeout:.0f}s (raise --timeout)", partial=so_far()) from None
+    except (OSError, http.client.HTTPException) as err:
+        raise ApiError(None, f"the stream was cut off ({_describe(err)})", partial=so_far()) from None
+    if not stopped:
+        raise ApiError(None, "the stream ended before the answer was complete", partial=so_far())
+    return so_far()
 
-    message["content"] = [blocks_by_index[i] for i in sorted(blocks_by_index)]
-    return message
+
+def send_message(body: dict, stream: bool, timeout: float) -> dict:
+    """POST /messages, retrying only what can't have been billed: 429, 5xx and 529 responses, and a server
+    that was never reached. A connection that drops after the request was sent is reported, not resent."""
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            return api_stream_messages(body, timeout) if stream else api_request("POST", "/messages", body, timeout)
+        except ApiError as err:
+            retryable = err.partial is None and (err.status in RETRY_STATUSES or err.never_sent)
+            if not retryable or attempt == MAX_RETRIES:
+                raise
+            wait = min(err.retry_after or RETRY_BASE * (2 ** attempt), 60.0)
+            label = f"API error {err.status}" if err.status else err.message
+            note(f"{label}; retrying in {wait:.0f}s ({attempt + 1}/{MAX_RETRIES})")
+            time.sleep(wait)
+    raise ApiError(None, "unreachable")
 
 
 def _parse_model_capabilities(model: dict) -> dict:
@@ -669,20 +766,101 @@ def usage_text(usage: dict | None) -> str:
     return "tokens " + " ".join(parts) if parts else ""
 
 
-def cost_guard(tokens: int, price: dict | None, model_id: str, approved: bool) -> str:
-    """Stops before an expensive request. Returns a short estimate for the preflight line."""
-    rates = effective_rates(price, tokens)
+def estimate_text_tokens(text: str) -> int:
+    """Characters per token: about 3.3 for code and diffs, 3.8 for prose. Characters / 4 was 15-20% low
+    on code. Large inputs are counted exactly by the API instead (count_tokens)."""
+    if not text:
+        return 0
+    symbols = sum(1 for c in text if not c.isalnum() and not c.isspace())
+    return int(len(text) / (3.3 if symbols / len(text) >= 0.15 else 3.8)) + 1
+
+
+def count_tokens(model_id: str, messages: list[dict], system: str | None) -> int | None:
+    """The exact input token count from POST /messages/count_tokens, or None if it can't say."""
+    body: dict = {"model": model_id, "messages": messages}
+    if system:
+        body["system"] = system
+    try:
+        data = api_request("POST", "/messages/count_tokens", body, timeout=60)
+    except ApiError:
+        return None
+    n = data.get("input_tokens")
+    return n if isinstance(n, int) and n > 0 else None
+
+
+def effective_level(store: Store, model_id: str, level: str | None) -> str:
+    return (level or store.model_entry(model_id).get("default_effort") or "high").lower()
+
+
+def expected_output(tokens_in: int, level: str, cap: int) -> int:
+    base, share = OUTPUT_GUESS.get(level, OUTPUT_GUESS["high"])
+    return min(cap, int(base + share * tokens_in))
+
+
+def estimate_cost(tokens_in: int, tokens_out: int, cap: int, price: dict | None, model_id: str,
+                  what: str = "input tokens") -> tuple[str, str | None]:
+    """The preflight estimate (input plus the likely thinking and answer; thinking counts as output and
+    toward max_tokens), and why the cost guard stops the request, if it does. The caller prints the
+    estimate and its warnings first, then applies the guard."""
+    rates = effective_rates(price, tokens_in)
     if rates:
-        estimate = tokens * rates[0] / 1_000_000
-        if estimate > MAX_INPUT_COST and not approved:
-            die(
-                f"estimated input cost {money(estimate)} (~{tokens:,} tokens on {model_id}) is over the "
-                f"${MAX_INPUT_COST:.2f} guard. Confirm with the user, then rerun with --yes."
-            )
-        return f"~{tokens:,} input tokens ≈ {money(estimate)}"
-    if tokens > MAX_INPUT_TOKENS_UNPRICED and not approved:
-        die(f"~{tokens:,} input tokens on {model_id}, whose price is unknown. Confirm with the user, then rerun with --yes.")
-    return f"~{tokens:,} input tokens"
+        cost_in = tokens_in * rates[0] / 1_000_000
+        cost_out = tokens_out * rates[1] / 1_000_000
+        cost_cap = cap * rates[1] / 1_000_000
+        text = (f"~{tokens_in:,} {what} ≈ {money(cost_in)} + thinking and answer ≈ {money(cost_out)} "
+                f"(at most {money(cost_cap)} at max_tokens {cap:,})")
+        if cost_in + cost_out > MAX_COST:
+            return text, (f"the estimated cost, {money(cost_in + cost_out)} on {model_id}, is over the "
+                          f"${MAX_COST:.2f} guard. Confirm with the user, then rerun with --yes.")
+        return text, None
+    if tokens_in > MAX_INPUT_TOKENS_UNPRICED:
+        return f"~{tokens_in:,} {what}", (f"~{tokens_in:,} {what} on {model_id}, whose price is unknown. "
+                                          f"Confirm with the user, then rerun with --yes.")
+    return f"~{tokens_in:,} {what}", None
+
+
+def cost_line(resp: dict, price: dict | None, conv_id: str | None = None) -> str:
+    usage = resp.get("usage")
+    cost = token_cost(usage, price)
+    tail = []
+    stop = resp.get("stop_reason")
+    if stop and stop not in ("end_turn", "stop_sequence"):
+        tail.append(f"stop_reason={stop}")
+    tail += [usage_text(usage), f"cost ≈ {money(cost)}" if cost is not None else "cost unknown"]
+    if conv_id:
+        tail.append(f"conversation_id={conv_id}")
+    elif resp.get("id"):
+        tail.append(f"message_id={resp['id']}")
+    return " · ".join(t for t in tail if t)
+
+
+def lower_effort_hint(effort: str) -> str:
+    order = ["low", "medium", "high", "xhigh", "max"]
+    if effort in order and order.index(effort) > 0:
+        return f"lower the effort (-t {order[order.index(effort) - 1]})"
+    return "lower the effort"
+
+
+def explain_stop(resp: dict, max_tokens: int, output_limit: int | None, has_text: bool,
+                 effort: str = "high") -> str | None:
+    """Why there is no usable answer, in plain words, or None if the answer is usable."""
+    stop = resp.get("stop_reason")
+    if stop == "refusal":
+        details = resp.get("stop_details") or {}
+        category = details.get("category")
+        why = f" ({category})" if category else ""
+        extra = f": {details['explanation']}" if details.get("explanation") else ""
+        return (f"Claude declined this request{why}{extra}. Rephrase it, send less, or try another model "
+                f"(-m opus or -m sonnet).")
+    if stop == "max_tokens" and not has_text:
+        used = (resp.get("usage") or {}).get("output_tokens") or max_tokens
+        room = f" (up to {output_limit:,} on this model)" if output_limit else ""
+        return (f"the model used its whole output budget thinking ({used:,} tokens; thinking counts toward "
+                f"max_tokens {max_tokens:,}) before writing any answer. To get one: {lower_effort_hint(effort)}, "
+                f"send less, or allow more with --max-tokens{room}; large values stream automatically.")
+    if not has_text:
+        return f"the response had no text (stop_reason {stop})"
+    return None
 
 
 # ---------------------------------------------------------------- content & conversations
@@ -801,14 +979,14 @@ def estimate_messages_tokens(messages: list[dict]) -> int:
     for msg in messages:
         content = msg.get("content")
         if isinstance(content, str):
-            total += max(1, len(content) // 4)
+            total += max(1, estimate_text_tokens(content))
         elif isinstance(content, list):
             for block in content:
                 if not isinstance(block, dict):
                     continue
                 btype = block.get("type")
                 if btype == "text":
-                    total += max(1, len(block.get("text", "")) // 4)
+                    total += max(1, estimate_text_tokens(block.get("text", "")))
                 elif btype == "image":
                     total += 1500
                 elif btype == "document":
@@ -905,17 +1083,52 @@ def cmd_ask(args: argparse.Namespace) -> None:
     messages = [*history, {"role": "user", "content": user_content}]
 
     model_id, level, price, live_info, warnings, line = preflight(store, args.model, args.thinking)
-    est_tokens = estimate_messages_tokens(messages) + (len(effective_system) // 4 if effective_system else 0)
-    estimate = cost_guard(max(1, est_tokens), price, model_id, args.yes)
-    note(f"{line} · {estimate}")
+    est_tokens = estimate_messages_tokens(messages) + (estimate_text_tokens(effective_system) if effective_system else 0)
+    counted = False
+    if est_tokens >= COUNT_TOKENS_ABOVE:
+        exact = count_tokens(model_id, messages, effective_system)
+        if exact:
+            est_tokens, counted = exact, True
+    est_tokens = max(1, est_tokens)
+    effort = effective_level(store, model_id, level)
+    output_limit = (live_info or {}).get("output_limit")
+    output_limit = output_limit if isinstance(output_limit, int) and output_limit > 0 else None
+
+    # Long requests stream: one quiet connection held open for many minutes is what drops.
+    stream = args.stream
+    if stream is None:
+        stream = est_tokens >= STREAM_INPUT_TOKENS or effort in ("high", "xhigh", "max")
+    if args.max_tokens is not None:
+        max_tokens = args.max_tokens
+    elif MAX_TOKENS_SET:
+        max_tokens = DEFAULT_MAX_TOKENS
+    else:
+        max_tokens = LONG_MAX_TOKENS if stream else DEFAULT_MAX_TOKENS
+    if output_limit:
+        max_tokens = min(max_tokens, output_limit)
+    if max_tokens > STREAM_THRESHOLD:
+        if args.stream is False:
+            die(f"--max-tokens above {STREAM_THRESHOLD:,} needs streaming; drop --no-stream")
+        stream = True
+
+    guess = expected_output(est_tokens, effort, max_tokens)
+    estimate, stop = estimate_cost(est_tokens, guess, max_tokens, price, model_id,
+                                   what="input tokens" + (" (counted)" if counted else ""))
+    if (effort in ("high", "xhigh", "max") and est_tokens >= LARGE_INPUT_WARN) or guess >= 0.8 * max_tokens:
+        room = f"up to {output_limit:,}" if output_limit else "higher"
+        warnings.append(
+            f"~{est_tokens:,} input tokens at {effort} effort: thinking counts toward max_tokens ({max_tokens:,}) and "
+            f"may use all of it before any answer. Split the input, {lower_effort_hint(effort)}, or raise "
+            f"--max-tokens ({room}; costs more)")
+    note(f"{line} · {estimate}" + (" · streaming" if stream else ""))
     for warning in warnings:
         note(f"warning: {warning}")
+    if stop and not args.yes:
+        die(stop)
 
-    body = build_request_body(model_id, messages, args.max_tokens, effective_system, level, live_info)
-    use_stream = args.stream or body["max_tokens"] > STREAM_THRESHOLD
-
+    body = build_request_body(model_id, messages, max_tokens, effective_system, level, live_info)
     try:
-        resp = api_stream_messages(body, args.timeout) if use_stream else api_request("POST", "/messages", body, args.timeout)
+        resp = send_message(body, stream, args.timeout)
     except ApiError as err:
         if err.status == 400 and level and re.search(r"effort|output_config|thinking", err.message, re.I):
             record_effort(store, model_id, level, accepted=False)
@@ -924,6 +1137,12 @@ def cmd_ask(args: argparse.Namespace) -> None:
             hint = f" Nearest level known to work: {better} (e.g. -m {model_id}-{better})." if better else ""
             die(f"{model_id} does not accept effort {level}: {err.message}{hint}")
         store.save()
+        if err.partial is not None:
+            partial_text = extract_text(err.partial)
+            if partial_text:
+                print("\n".join(partial_text).strip())
+                note("the text above is partial")
+            note(cost_line(err.partial, price) + " (so far; what was generated is billed)")
         die(str(err))
     record_effort(store, model_id, level, accepted=True)
     store.save()
@@ -931,20 +1150,20 @@ def cmd_ask(args: argparse.Namespace) -> None:
     if args.raw:
         print(json.dumps(redact(resp), indent=2), file=sys.stderr)
     texts = extract_text(resp)
-    if not texts:
-        die("response had no text:\n" + json.dumps(redact(resp))[:3000])
+    refused = resp.get("stop_reason") == "refusal"
+    if texts:
+        print("\n".join(texts).strip())
+    problem = explain_stop(resp, body["max_tokens"], output_limit, bool(texts), effort)
+    if problem or refused:
+        note(cost_line(resp, price))
+        die(problem or "Claude declined to finish this answer")
     answer = "\n".join(texts).strip()
-    print(answer)
-
     conv_id = args.cont or resp.get("id") or f"conv_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
     save_conversation(conv_id, model_id, effective_system, [*messages, {"role": "assistant", "content": answer}])
-
     if resp.get("stop_reason") == "max_tokens":
-        note(f"warning: output stopped at max_tokens ({body['max_tokens']}); raise --max-tokens if the answer looks cut off")
-    usage = resp.get("usage")
-    cost = token_cost(usage, price)
-    tail = [usage_text(usage), f"cost ≈ {money(cost)}" if cost is not None else "cost unknown", f"conversation_id={conv_id}"]
-    note(" · ".join(t for t in tail if t))
+        note(f"warning: the answer was cut off at max_tokens ({body['max_tokens']:,}, thinking included); "
+             f"raise --max-tokens or lower the effort for a complete one")
+    note(cost_line(resp, price, conv_id))
 
 
 def cmd_check(args: argparse.Namespace) -> None:
@@ -1081,7 +1300,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         ("script", short_path(Path(__file__).resolve())),
         ("api key", key_text),
         ("config", short_path(CONFIG_PATH) + ("" if CONFIG_PATH.exists() else " (not created; built-in defaults)")),
-        ("defaults", f"model {DEFAULT_MODEL} · max_tokens {DEFAULT_MAX_TOKENS} · cost guard ${MAX_INPUT_COST:.2f}"),
+        ("defaults", f"model {DEFAULT_MODEL} · max_tokens {DEFAULT_MAX_TOKENS} ({LONG_MAX_TOKENS} when streamed, unless set) "
+                     f"· cost guard ${MAX_COST:.2f}"),
         ("catalog", f"{short_path(store.catalog_path)} · checked {store.catalog.get('verified_on', 'never')}"
                     + (f" ({age} days ago)" if age is not None else "")),
         ("state", short_path(STATE_PATH)),
@@ -1140,13 +1360,16 @@ def main() -> None:
                      help="effort level: low, medium, high, xhigh, max (overrides a -m suffix)")
     ask.add_argument("-c", "--continue", dest="cont", metavar="CONVERSATION_ID",
                      help="continue an earlier conversation (id is printed on stderr)")
-    ask.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
-                     help=f"maximum output tokens including thinking (default {DEFAULT_MAX_TOKENS}; >{STREAM_THRESHOLD} auto-streams)")
-    ask.add_argument("--stream", action="store_true", help="force SSE streaming")
+    ask.add_argument("--max-tokens", type=int, default=None,
+                     help=f"maximum output tokens, thinking included (default {DEFAULT_MAX_TOKENS:,}, or "
+                          f"{LONG_MAX_TOKENS:,} when streaming; above {STREAM_THRESHOLD:,} always streams)")
+    ask.add_argument("--stream", dest="stream", action="store_true", default=None,
+                     help=f"stream the answer (automatic from {STREAM_INPUT_TOKENS:,} input tokens or at high effort and above)")
+    ask.add_argument("--no-stream", dest="stream", action="store_false", help="wait for the whole answer on one connection")
     ask.add_argument("--yes", action="store_true", help="the user approved a request over the cost guard")
     ask.add_argument("--timeout", type=float, default=600, help="seconds to wait (default 600)")
     ask.add_argument("--raw", action="store_true", help="also print the full JSON response to stderr")
-    ask.set_defaults(handler=cmd_ask)
+    ask.set_defaults(handler=cmd_ask, stream=None)
 
     check = sub.add_parser("check", help="preflight a model and effort without sending a prompt")
     check.add_argument("spec", nargs="?", help=f"e.g. opus-high, fable-max, claude-sonnet-5-5 (default {DEFAULT_MODEL})")

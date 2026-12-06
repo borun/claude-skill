@@ -14,10 +14,13 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -84,16 +87,49 @@ DEFAULT_MODELS = [
 
 
 class FakeAnthropic(http.server.BaseHTTPRequestHandler):
-    """Answers like the Anthropic API: GET /v1/models and POST /v1/messages (JSON + SSE)."""
+    """Answers like the Anthropic API: GET /v1/models, POST /v1/messages (JSON + SSE) and
+    POST /v1/messages/count_tokens. Markers in the prompt pick the failure under test: THINK_ALL
+    (thinking used all of max_tokens), REFUSE, RESET (the connection drops mid-answer),
+    MIDSTREAM_ERROR (an overloaded_error event inside a stream) and OVERLOADED_ONCE (one 529)."""
 
     models: list[dict] = list(DEFAULT_MODELS)
     models_down = False
     forced_status: int | None = None
-    requests: list[dict] = []
+    requests: list[dict] = []     # message bodies
+    counts: list[dict] = []       # count_tokens bodies
     msg_counter = 0
+    overloaded_left = 0
 
     def log_message(self, *args):
         pass
+
+    def finish(self):
+        try:
+            super().finish()
+        except OSError:
+            pass  # the connection was reset on purpose
+
+    def drop(self) -> None:
+        """Drop the connection with a TCP reset, as a proxy timing out would."""
+        self.wfile.flush()
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                   struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0))
+        self.connection.close()
+        self.close_connection = True
+
+    def send_events(self, events: list, drop_after: int | None = None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for n, (ev, data) in enumerate(events):
+            if drop_after is not None and n == drop_after:
+                # Let the client read what was sent before the reset: on Windows, an abortive close
+                # discards data the client hasn't read yet, so an immediate reset would lose it.
+                self.wfile.flush()
+                time.sleep(0.5)
+                return self.drop()
+            self.wfile.write(f"event: {ev}\ndata: {json.dumps(data)}\n\n".encode())
+        self.close_connection = True
 
     def reply(self, code: int, payload: dict) -> None:
         data = json.dumps(payload).encode()
@@ -124,8 +160,20 @@ class FakeAnthropic(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/count_tokens"):
+            FakeAnthropic.counts.append(body)
+            if not self.authorised():
+                return
+            chars = len(json.dumps(body["messages"])) + len(body.get("system") or "")
+            return self.reply(200, {"input_tokens": int(chars / 3.3)})
         FakeAnthropic.requests.append(body)
         if not self.authorised():
+            return
+        prompt = json.dumps(body["messages"])
+        if "OVERLOADED_ONCE" in prompt and FakeAnthropic.overloaded_left > 0:
+            FakeAnthropic.overloaded_left -= 1
+            return self.reply(529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
+        if self.special(body, prompt):
             return
         if FakeAnthropic.forced_status:
             return self.reply(FakeAnthropic.forced_status, {"type": "error", "error": {"message": "rate limit exceeded"}})
@@ -136,7 +184,7 @@ class FakeAnthropic(http.server.BaseHTTPRequestHandler):
                 "type": "error",
                 "error": {"type": "invalid_request_error", "message": "output_config.effort 'xhigh' is not supported for claude-opus-4-6."},
             })
-        if body.get("max_tokens", 0) > 21333 and not body.get("stream"):
+        if body.get("max_tokens", 0) > 21333 and not body.get("stream"):  # noqa: E501 (as the real API)
             return self.reply(400, {
                 "type": "error",
                 "error": {"type": "invalid_request_error", "message": "Streaming is required when max_tokens is greater than 21,333."},
@@ -197,6 +245,65 @@ class FakeAnthropic(http.server.BaseHTTPRequestHandler):
         })
 
 
+def _start(msg_id: str, model: str, input_tokens: int) -> tuple:
+    return ("message_start", {"type": "message_start", "message": {
+        "id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [],
+        "stop_reason": None, "usage": {"input_tokens": input_tokens, "output_tokens": 0}}})
+
+
+def _special(self, body: dict, prompt: str) -> bool:
+    """The failure cases; returns True when it answered."""
+    model, mt, stream = body["model"], body.get("max_tokens"), body.get("stream")
+    if "THINK_ALL" in prompt:
+        if stream:
+            self.send_events([
+                _start("msg_think", model, 160460),
+                ("content_block_start", {"type": "content_block_start", "index": 0,
+                                         "content_block": {"type": "thinking", "thinking": ""}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                         "delta": {"type": "signature_delta", "signature": "sig"}}),
+                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                                   "usage": {"output_tokens": mt}}),
+                ("message_stop", {"type": "message_stop"})])
+        else:
+            self.reply(200, {"id": "msg_think", "type": "message", "role": "assistant", "model": model,
+                             "stop_reason": "max_tokens", "content": [{"type": "thinking", "thinking": "", "signature": "s"}],
+                             "usage": {"input_tokens": 160460, "output_tokens": mt}})
+        return True
+    if "REFUSE" in prompt:
+        self.reply(200, {"id": "msg_refused", "type": "message", "role": "assistant", "model": model, "content": [],
+                         "stop_reason": "refusal",
+                         "stop_details": {"type": "refusal", "category": "cyber", "explanation": "Declined by a safety classifier."},
+                         "usage": {"input_tokens": 500, "output_tokens": 3}})
+        return True
+    if "RESET" in prompt:
+        if stream:
+            self.send_events([
+                _start("msg_cut", model, 50000),
+                ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "The first half"}}),
+                ("message_stop", {"type": "message_stop"})], drop_after=3)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "5000")
+            self.end_headers()
+            self.wfile.write(b'{"id": "msg_lost", "content": [')
+            self.drop()
+        return True
+    if "MIDSTREAM_ERROR" in prompt and stream:
+        self.send_events([
+            _start("msg_overload", model, 1200),
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Partial"}}),
+            ("error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})])
+        return True
+    return False
+
+
+FakeAnthropic.special = _special
+
+
 class ClaudeScriptTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -213,7 +320,9 @@ class ClaudeScriptTest(unittest.TestCase):
         FakeAnthropic.models_down = False
         FakeAnthropic.forced_status = None
         FakeAnthropic.requests = []
+        FakeAnthropic.counts = []
         FakeAnthropic.msg_counter = 0
+        FakeAnthropic.overloaded_left = 1
         self.tmp = Path(tempfile.mkdtemp())
         self.env = {
             k: v for k, v in os.environ.items()
@@ -223,6 +332,7 @@ class ClaudeScriptTest(unittest.TestCase):
             "ANTHROPIC_API_BASE": self.base,
             "ANTHROPIC_API_KEY": KEY,
             "CLAUDE_USE_KEYCHAIN": "0",
+            "CLAUDE_RETRY_SECONDS": "0.05",
             "XDG_CONFIG_HOME": str(self.tmp / "config"),
             "XDG_CACHE_HOME": str(self.tmp / "cache"),
         })
@@ -431,6 +541,108 @@ class ClaudeScriptTest(unittest.TestCase):
         path.write_text(json.dumps(edited))
         self.assertIn("$9/$20", self.run_script("check", "opus").stdout)
 
+
+    # -- large and long requests (1.1) -------------------------------------------------
+
+    def test_thinking_that_uses_all_of_max_tokens_shows_cost_and_cause(self):
+        result = self.run_script("ask", "THINK_ALL review", "-m", "sonnet-medium", "--no-stream", "--yes")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        for expected in ("stop_reason=max_tokens", "in=160460", "out=16384", "cost ≈ $0.48",
+                         "used its whole output budget thinking (16,384 tokens", "--max-tokens (up to 128,000"):
+            self.assertIn(expected, result.stderr)
+
+    def test_thinking_cap_on_the_streaming_path(self):
+        result = self.run_script("ask", "THINK_ALL review", "-m", "sonnet-high", "--yes")
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(FakeAnthropic.requests[0]["stream"])
+        self.assertIn("out=64000", result.stderr)
+        self.assertIn("whole output budget thinking (64,000 tokens", result.stderr)
+
+    def test_refusal_is_explained(self):
+        result = self.run_script("ask", "REFUSE", "-m", "sonnet-medium", "--no-stream")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("stop_reason=refusal", result.stderr)
+        self.assertIn("cost ≈", result.stderr)
+        self.assertIn("Claude declined this request (cyber): Declined by a safety classifier.", result.stderr)
+        self.assertNotIn('"content": []', result.stderr)                  # no raw JSON dump
+
+    def test_dropped_connection_is_one_clear_error_and_not_resent(self):
+        result = self.run_script("ask", "RESET", "-m", "sonnet-medium", "--no-stream")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        errors = [line for line in result.stderr.splitlines() if line.startswith("claude:")]
+        self.assertEqual(len(errors), 1, result.stderr)
+        self.assertIn("connection to the Anthropic API was lost", errors[0])
+        self.assertEqual(len(FakeAnthropic.requests), 1)                  # never sent twice
+
+    def test_cut_off_stream_keeps_the_partial_answer_and_cost(self):
+        result = self.run_script("ask", "RESET", "-m", "sonnet-high")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("The first half", result.stdout)
+        self.assertIn("the stream was cut off", result.stderr)
+        self.assertIn("in=50000", result.stderr)                         # what was billed so far
+        self.assertEqual(len(FakeAnthropic.requests), 1)
+
+    def test_error_inside_a_stream_is_reported_not_retried(self):
+        result = self.run_script("ask", "MIDSTREAM_ERROR", "-m", "sonnet-high")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Partial", result.stdout)
+        self.assertIn("the answer stopped partway: Overloaded", result.stderr)
+        self.assertEqual(len(FakeAnthropic.requests), 1)
+
+    def test_overload_before_the_answer_is_retried(self):
+        result = self.run_script("ask", "OVERLOADED_ONCE", "-m", "sonnet-medium")
+        self.assertOk(result)
+        self.assertIn("API error 529; retrying", result.stderr)
+        self.assertEqual(len(FakeAnthropic.requests), 2)
+
+    def test_high_effort_streams_with_room_to_think(self):
+        self.assertOk(self.run_script("ask", "x", "-m", "sonnet-high"))
+        body = FakeAnthropic.requests[0]
+        self.assertTrue(body["stream"])
+        self.assertEqual(body["max_tokens"], 64000)
+
+    def test_small_medium_request_stays_unstreamed(self):
+        self.assertOk(self.run_script("ask", "x", "-m", "sonnet-medium"))
+        body = FakeAnthropic.requests[0]
+        self.assertNotIn("stream", body)
+        self.assertEqual(body["max_tokens"], 16384)
+
+    def test_configured_max_tokens_is_kept_when_streaming(self):
+        self.assertOk(self.run_script("ask", "x", "-m", "sonnet-high", env={"CLAUDE_MAX_TOKENS": "12000"}))
+        self.assertEqual(FakeAnthropic.requests[0]["max_tokens"], 12000)
+
+    def test_large_code_input_is_counted_warned_and_guarded(self):
+        line = "-    if (cfg[i] != prev) { return apply(cfg, i + 1); }  // retry; see #42\n"
+        (self.tmp / "big.diff").write_text(line * (500_000 // len(line)))
+        result = self.run_script("ask", "review", "-f", "big.diff", "-m", "sonnet-high")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(FakeAnthropic.requests, [])                     # nothing sent for an answer
+        self.assertEqual(len(FakeAnthropic.counts), 1)
+        self.assertIn("input tokens (counted)", result.stderr)
+        self.assertIn("may use all of it before any answer", result.stderr)   # shown before the guard stops
+        self.assertIn("--yes", result.stderr)
+
+    def test_code_estimate_without_counting(self):
+        spec = importlib.util.spec_from_file_location("claude_estimate", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        code = "+        resp = api_request(\"POST\", f\"/messages/{mid}\", body, timeout)  # 1.1\n" * 6000
+        real = len(code) / 3.245
+        self.assertLess(abs(module.estimate_text_tokens(code) - real) / real, 0.10)
+
+    def test_old_cost_guard_setting_still_works(self):
+        (self.tmp / "big.txt").write_text("word " * 60_000)
+        blocked = self.run_script("ask", "x", "-f", "big.txt", "-m", "sonnet", env={"CLAUDE_MAX_INPUT_COST": "0.01"})
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("$0.01 guard", blocked.stderr)
+
+    def test_no_stream_with_a_large_max_tokens_is_refused(self):
+        result = self.run_script("ask", "x", "-m", "sonnet-medium", "--max-tokens", "64000", "--no-stream")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("needs streaming", result.stderr)
 
 if __name__ == "__main__":
     unittest.main()
